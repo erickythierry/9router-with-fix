@@ -239,7 +239,7 @@ describe("OpenCodeExecutor session invalidation", () => {
     expect(b).not.toBe(a);
   });
 
-  it("never touches a client-supplied native session", async () => {
+  it("drops a client-supplied native session after it is rejected", async () => {
     const native = "ses_0123456789abABCDEFGHIJKLMN";
     baseExecuteMock.mockResolvedValue(upstream(429, FREE_USAGE));
     const executor = new OpenCodeExecutor("opencode", {});
@@ -248,7 +248,43 @@ describe("OpenCodeExecutor session invalidation", () => {
     await run(executor, undefined, c);
     await run(executor, undefined, c);
 
-    expect(baseExecuteMock.mock.calls.map(sessionOf)).toEqual([native, native]);
+    // Without a proxy the retry would only repeat the egress, so the spent id is
+    // dropped instead of resent and the second call mints its own.
+    const [first, second] = baseExecuteMock.mock.calls.map(sessionOf);
+    expect(first).toBe(native);
+    expect(second).not.toBe(native);
+    expect(second).toMatch(/^ses_/);
+  });
+
+  it("retries a quota 429 on a fresh session and tunnel when a proxy is set", async () => {
+    baseExecuteMock
+      .mockResolvedValueOnce(upstream(429, FREE_USAGE))
+      .mockResolvedValueOnce(upstream(200, "data: ok\n\n"));
+    const executor = new OpenCodeExecutor("opencode", {});
+
+    const pending = executor.execute({
+      model: "deepseek-v4.1-flash-free",
+      body: { messages: [{ role: "user", content: "say OK" }] },
+      stream: true,
+      credentials: {},
+      proxyOptions: { connectionProxyEnabled: true, connectionProxyUrl: "http://u:p@10.8.0.9:15050" },
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+    const result = await pending;
+
+    expect(baseExecuteMock).toHaveBeenCalledTimes(2);
+    expect(result.response.status).toBe(200);
+    const [first, second] = baseExecuteMock.mock.calls.map(sessionOf);
+    expect(second).not.toBe(first);
+  });
+
+  it("does not retry a quota 429 without a proxy", async () => {
+    baseExecuteMock.mockResolvedValue(upstream(429, FREE_USAGE));
+
+    const result = await run(new OpenCodeExecutor("opencode", {}));
+
+    expect(baseExecuteMock).toHaveBeenCalledTimes(1);
+    expect(result.response.status).toBe(429);
   });
 
   it("forgetOpencodeSession ignores ids it never minted", () => {

@@ -51,17 +51,25 @@ export class OpencodeTlsUnavailableError extends Error {
   }
 }
 
-function normalizeProxyKey(proxyUrl) {
+/** scheme://host:port — safe to log, never carries credentials. */
+function proxyDisplay(proxyUrl) {
   const raw = typeof proxyUrl === "string" ? proxyUrl.trim() : "";
   if (!raw) return "";
   try {
-    // Credentials are part of the identity (auth context isolates pools), but
-    // must never surface in logs or error text. Keep only scheme://host:port.
     const parsed = new URL(raw);
     return `${parsed.protocol}//${parsed.hostname}${parsed.port ? `:${parsed.port}` : ""}`;
   } catch {
-    return raw; // unverifiable — treat the raw string as its own key
+    return raw;
   }
+}
+
+/**
+ * Cache identity. Credentials are part of it: rotating proxies carry the
+ * session in the userinfo (`user-session-42:pw@host`), so stripping them pins
+ * every rotation to the first tunnel and the IP never changes.
+ */
+function normalizeProxyKey(proxyUrl) {
+  return typeof proxyUrl === "string" ? proxyUrl.trim() : "";
 }
 
 async function buildSession(proxyUrl) {
@@ -76,7 +84,7 @@ async function buildSession(proxyUrl) {
     // proxy — not next to it.
     ...(proxyUrl ? { proxy: proxyUrl } : {}),
   });
-  return Object.assign(session, { __proxyKey: normalizeProxyKey(proxyUrl) });
+  return Object.assign(session, { __proxyKey: proxyDisplay(proxyUrl) });
 }
 
 async function loadSession(proxyUrl = "") {
@@ -116,10 +124,13 @@ export function resetOpencodeTlsSession() {
  * selected proxy. wreq-js owns the transport, so no undici dispatcher is
  * involved. Omit it for the direct path.
  */
-export async function opencodeTlsFetch(url, init = {}, { signal, timeoutMs = DEFAULT_TIMEOUT_MS, proxyUrl = "" } = {}) {
+export async function opencodeTlsFetch(url, init = {}, { signal, timeoutMs = DEFAULT_TIMEOUT_MS, proxyUrl = "", forceFreshSocket = false } = {}) {
   let session;
   try {
-    session = await loadSession(proxyUrl);
+    // Single-host rotating proxies rotate per TCP connection. A cached session
+    // keeps its tunnel alive, so every request exits the same IP — the rotation
+    // never happens. Build a throwaway session instead and close it after.
+    session = forceFreshSocket ? await buildSession(proxyUrl) : await loadSession(proxyUrl);
   } catch (error) {
     throw new OpencodeTlsUnavailableError(
       `wreq-js unavailable (${error instanceof Error ? error.message : "unknown"}) — install the optional wreq-js dependency to reach the OpenCode free tier`
@@ -135,15 +146,21 @@ export async function opencodeTlsFetch(url, init = {}, { signal, timeoutMs = DEF
   if (init.body !== undefined) options.body = init.body;
   if (signal) options.signal = signal;
 
-  const res = await session.fetch(url, options);
+  let res;
+  try {
+    res = await session.fetch(url, options);
+  } finally {
+    // Only the throwaway session is closed here; a cached one keeps serving.
+    if (forceFreshSocket) session.close?.();
+  }
   const headers = {};
   res.headers?.forEach?.((value, key) => {
     headers[key] = value;
   });
   // Transport-level proof, not selection-level: this is only set after the
   // session that actually holds the proxy tunnel returned a response. The
-  // value never carries credentials (normalizeProxyKey strips them).
-  if (proxyUrl) headers["x-9r-proxy-via"] = session.__proxyKey || "wreq-js-proxy";
+  // value never carries credentials (proxyDisplay strips them).
+  if (proxyUrl) headers["x-9r-proxy-via"] = proxyDisplay(proxyUrl) || "wreq-js-proxy";
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 

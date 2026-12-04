@@ -89,12 +89,31 @@ describe("opencodeTlsClient proxy-aware sessions", () => {
     expect(newFetch).toHaveBeenCalledTimes(1);
   });
 
-  it("strips credentials from the proxy identity key", async () => {
+  it("keys the session by the full URL, credentials included", async () => {
     const { __test__ } = await import("../../open-sse/services/opencodeTlsClient.js");
-    expect(__test__.normalizeProxyKey("socks5://user:p%40ss@127.0.0.1:9050")).toBe("socks5://127.0.0.1:9050");
-    expect(__test__.normalizeProxyKey("http://u:p@10.0.0.1:8080")).toBe("http://10.0.0.1:8080");
+    // Rotating proxies carry the rotation in the userinfo; stripping it pinned
+    // every request to the first tunnel, so the IP never changed.
+    expect(__test__.normalizeProxyKey("socks5://user:p%40ss@127.0.0.1:9050")).toBe("socks5://user:p%40ss@127.0.0.1:9050");
+    expect(__test__.normalizeProxyKey("http://sess-1:pw@10.8.0.9:15050"))
+      .not.toBe(__test__.normalizeProxyKey("http://sess-2:pw@10.8.0.9:15050"));
     expect(__test__.normalizeProxyKey("")).toBe("");
     expect(__test__.normalizeProxyKey(undefined)).toBe("");
+  });
+
+  it("builds a throwaway session per call when the socket must be fresh", async () => {
+    const fresh = vi.fn().mockResolvedValue(new Response("ok", { status: 200 }));
+    createSessionMock.mockResolvedValue(makeSession(fresh));
+    const close = vi.fn();
+    createSessionMock.mockImplementation(async () => Object.assign(makeSession(fresh), { close }));
+
+    const { opencodeTlsFetch, __test__ } = await import("../../open-sse/services/opencodeTlsClient.js");
+    await opencodeTlsFetch("https://opencode.ai/a", {}, { proxyUrl: "http://u:p@10.8.0.9:15050", forceFreshSocket: true });
+    await opencodeTlsFetch("https://opencode.ai/a", {}, { proxyUrl: "http://u:p@10.8.0.9:15050", forceFreshSocket: true });
+
+    // One new session per call, none cached, and the throwaway ones are closed.
+    expect(createSessionMock).toHaveBeenCalledTimes(2);
+    expect(__test__.sessionsByProxy.size).toBe(0);
+    expect(close).toHaveBeenCalledTimes(2);
   });
 
   it("tags the response with transport-level proof when a proxy carried it", async () => {

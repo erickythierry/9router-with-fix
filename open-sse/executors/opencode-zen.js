@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { DefaultExecutor } from "./default.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
 import { isMuseSparkModel, isOpencodeFreeTierModel } from "../providers/models/helpers.js";
+import { burnNativeSession, isNativeSessionBurnt } from "./opencode.js";
 import {
   normalizeResponsesInput,
   clampResponsesCallId,
@@ -247,6 +248,7 @@ export class OpenCodeZenExecutor extends DefaultExecutor {
   prepareRequestCredentials({ body, credentials, providerSessionId, clientTool } = {}) {
     const sourceCredentials = credentials || {};
     const native = nativeSession(sourceCredentials.rawHeaders);
+    const nativeLive = native && !isNativeSessionBurnt(native) ? native : null;
     const resolved = normalizeSession(providerSessionId) || resolveSessionId({
       headers: sourceCredentials.rawHeaders,
       body,
@@ -256,13 +258,20 @@ export class OpenCodeZenExecutor extends DefaultExecutor {
 
     return {
       ...sourceCredentials,
-      [SESSION_FIELD]: native || translatedSession(resolved, clientTool),
+      [SESSION_FIELD]: nativeLive || translatedSession(resolved, clientTool),
     };
   }
 
   async execute(args) {
     const credentials = this.prepareRequestCredentials(args);
-    return super.execute({ ...args, credentials });
+    const result = await super.execute({ ...args, credentials });
+    // No retry loop here: just stop resending a client session upstream refused.
+    const status = result?.response?.status;
+    const used = credentials[SESSION_FIELD];
+    if ((status === 429 || status === 403) && used && used === nativeSession(args.credentials?.rawHeaders)) {
+      burnNativeSession(used);
+    }
+    return result;
   }
 
   buildHeaders(credentials, stream = true, url, model) {

@@ -35,6 +35,20 @@ const OPENCODE_OVERLOAD_BASE_MS = 800;
 const OPENCODE_OVERLOAD_MAX_MS = 4000;
 const OPENCODE_OVERLOAD_RE = /overloaded/i;
 
+// Quota rejections are retried on a fresh session *and* a fresh proxy tunnel.
+// Without a proxy a retry only repeats the same egress, so it is skipped.
+const OPENCODE_QUOTA_ATTEMPTS = 3;
+
+function hasProxy(proxyOptions) {
+  return Boolean(
+    proxyOptions?.proxyPoolId
+    || proxyOptions?.connectionProxyUrl
+    || proxyOptions?.url
+    || proxyOptions?.connectionProxyEnabled === true
+    || proxyOptions?.enabled === true
+  );
+}
+
 /**
  * Classify a gated free-lane rejection:
  * - "overload": transient 429 load shedding, worth retrying.
@@ -208,6 +222,23 @@ export function stableSessionId(credentials) {
   return sessionId;
 }
 
+// Sessions the downstream client supplied. They live in no store above, so
+// forgetting one is a no-op and the CLI keeps resending a spent id. Remember
+// them here so a rejected native session is skipped on the next request.
+const burntNativeSessions = new Set();
+const MAX_BURNT_SESSIONS = 1000;
+
+export function burnNativeSession(sessionId) {
+  if (burntNativeSessions.size >= MAX_BURNT_SESSIONS) {
+    burntNativeSessions.delete(burntNativeSessions.values().next().value);
+  }
+  burntNativeSessions.add(sessionId);
+}
+
+export function isNativeSessionBurnt(sessionId) {
+  return Boolean(sessionId) && burntNativeSessions.has(sessionId);
+}
+
 // The memoized sessions above are never refreshed on failure, so once upstream
 // spends or flags one, every later request reuses it and fails the same way
 // until restart (#5559). Drop the rejected id so the next request mints a fresh
@@ -276,7 +307,8 @@ function isMessagesModel(model) {
 function resolveOpencodeSession(body, credentials, providerSessionId, clientTool) {
   const headers = credentials?.rawHeaders || {};
   const native = nativeSession(headers);
-  if (native) return native;
+  // Skip a native id upstream already rejected so the fallthrough mints a new one.
+  if (native && !isNativeSessionBurnt(native)) return native;
 
   let incoming = null;
   for (const [key, value] of Object.entries(headers)) {
@@ -285,6 +317,8 @@ function resolveOpencodeSession(body, credentials, providerSessionId, clientTool
       break;
     }
   }
+  // The same header is re-read here, so a burnt native id must not resurface.
+  if (incoming && isNativeSessionBurnt(incoming)) incoming = null;
 
   const hinted = incoming || normalizeSession(providerSessionId);
   if (hinted) return translateSessionId(hinted, clientTool);
@@ -465,12 +499,17 @@ export class OpenCodeExecutor extends BaseExecutor {
   // URL through when one is). Fail-open: without wreq-js the request still goes
   // out on native fetch instead of erroring here.
   async execute(args) {
-    const credentials = this.prepareRequestCredentials(args);
+    // Re-resolved on every attempt: a rejected session must be replaced on the
+    // retry, so this cannot be computed once up front.
+    let credentials = this.prepareRequestCredentials(args);
+    // Read by the adapter at call time. proxyAwareFetch rebuilds the options it
+    // forwards, so the flag cannot ride there without threading it through.
+    let freshSocket = false;
     const directFetch = (url, options, proxyUrl) => opencodeTlsFetch(url, {
       method: options.method,
       headers: options.headers,
       body: options.body,
-    }, { signal: options.signal, proxyUrl });
+    }, { signal: options.signal, proxyUrl, forceFreshSocket: freshSocket });
     // wreq-js tunnels the proxy itself; adapters that cannot must stay on undici.
     directFetch.proxyCapable = true;
     const run = () => super.execute({ ...args, credentials, directFetch });
@@ -480,6 +519,7 @@ export class OpenCodeExecutor extends BaseExecutor {
     // the OpenCode CLI retries it. Match that behaviour here: inspect a clone of
     // the body (a stream, so never read the original), retry transient overloads
     // with backoff, and hand back every other response untouched.
+    let quotaRetries = 0;
     for (let attempt = 1; ; attempt++) {
       const result = await run();
       const rejection = await classifyRejection(result?.response);
@@ -488,8 +528,25 @@ export class OpenCodeExecutor extends BaseExecutor {
         // drops ids we minted, so the next request starts on a fresh one.
         if (forgetOpencodeSession(credentials[SESSION_FIELD])) {
           args.log?.debug?.("SESSION", `OpenCode ${result.response.status}: dropped cached session, next request re-mints`);
+        } else {
+          // Minted by the client, not by us: nothing to drop, so remember it.
+          burnNativeSession(credentials[SESSION_FIELD]);
         }
-        return result;
+        // Quota is accounted per session *and* per egress. Rotating only the
+        // session still bills the same spent tunnel, so retry on a fresh one
+        // too — otherwise a rotating proxy never actually rotates.
+        if (!hasProxy(args.proxyOptions) || quotaRetries >= OPENCODE_QUOTA_ATTEMPTS || args.signal?.aborted) {
+          return result;
+        }
+        quotaRetries++;
+        result.response.body?.cancel?.().catch?.(() => {});
+        args.log?.debug?.("RETRY", `OpenCode quota rejected, fresh session+tunnel ${quotaRetries}/${OPENCODE_QUOTA_ATTEMPTS}`);
+        freshSocket = true;
+        // The burnt id is now skipped, so this mints a replacement.
+        credentials = this.prepareRequestCredentials(args);
+        await sleep(300 + Math.random() * 400, args.signal);
+        if (args.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+        continue;
       }
       // A disconnected client should not keep the retry loop (and the free lane)
       // busy for another ~20 s.
