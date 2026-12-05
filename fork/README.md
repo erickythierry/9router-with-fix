@@ -36,7 +36,7 @@ node_modules/.bin/vitest run unit/claude-client-fork-fixes.test.js
 
 O baseline de `tests/__baseline__/` está defasado e acusa falhas do próprio upstream como
 regressão. Para comparar, rode a suíte com `--reporter=json` na `patches` e num worktree do
-`master` e compare os testes que falham. Na 0.5.123 deu 52 falhas nas duas.
+`master` e compare os testes que falham. Na 0.5.128 deu 51 falhas nas duas.
 
 ## Build e deploy
 
@@ -133,12 +133,6 @@ curl -s http://localhost:20128/v1/systemone -H "Authorization: Bearer $API_KEY" 
   `estimateInputTokens(body)` (≈ chars/4 do body). O usage real continua chegando no
   `message_delta`. É estimativa, não contagem exata do upstream.
 
-### 5. Preço do Claude 5.5
-
-- Arquivos: `open-sse/providers/pricing.js`, `tests/unit/cached-token-usage.test.js`
-- `claude-haiku-5-5` com preço por faixa (`HAIKU_5_5`), no lugar do preço fixo do upstream.
-- Cache read do `claude-sonnet-5-5*` (inclusive `-max`) a $0.10/M; o upstream usa $0.20/M.
-
 ### 6. Parser de tool call do `deepseek-web`
 
 - Arquivos: `open-sse/translator/deepseekWebTools.js`, `webTools.js`, `executors/deepseek-web.js`
@@ -152,8 +146,9 @@ curl -s http://localhost:20128/v1/systemone -H "Authorization: Bearer $API_KEY" 
   `tests/unit/antigravity-billing-header-rewrite.test.js`
 - Sintoma: `429 RESOURCE_EXHAUSTED` sem detalhe de quota, com a conta cheia.
 - Causa: o Google recusa certos textos de agente de terceiros no `systemInstruction`.
-- Fix: troca `Claude Code` por `Antigravity`, `interactive agent` por `AI assistant` e reescreve
-  o parágrafo de segurança do Claude Code (`IMPORTANT: Assist with authorized security testing…`).
+- Fix: troca `Claude Code` por `Antigravity` e `interactive agent` por `AI assistant`. Desde a
+  0.5.128 o upstream apaga sozinho a linha de identidade e o parágrafo de segurança do Claude Code
+  (`2ed59a16`); o fork tirou a sua reescrita desse parágrafo.
 - Desde a 0.5.123 o upstream repete a request recusada com o system no primeiro turno de user
   (`moveSystemInstructionToContents`). O fork tirou a sua versão desse movimento e mantém só as
   reescritas, que evitam a primeira ida e volta recusada.
@@ -165,5 +160,7 @@ curl -s http://localhost:20128/v1/systemone -H "Authorization: Bearer $API_KEY" 
 - Session ID / `forceStream` do `opencode` free tier: sintoma sumiu em 0.5.95.
 - System prompt do Cursor (`cu/*`): fora de uso.
 - System prompt do Antigravity no primeiro turno de user: o upstream cobre com retry em 0.5.123.
+- Preço do Claude 5.5 (Haiku 5.5 por faixa, cache read do Sonnet 5.5 a $0.10/M): upstream
+  corrigiu em `f87e3d0b` (v0.5.128).
 
 Os scripts legados foram descontinuados, caso o sintoma volte consulte os commits de histórico.
