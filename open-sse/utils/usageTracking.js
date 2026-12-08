@@ -355,6 +355,9 @@ export function mergeUsage(prev, next) {
   return merged;
 }
 
+// Anthropic's ceiling for one image (~1.15 MP / 750 px per token).
+const IMAGE_TOKENS = 1600;
+
 /**
  * Estimate input tokens from request body
  * Calculate total body size for more accurate estimation
@@ -364,11 +367,21 @@ export function estimateInputTokens(body) {
 
   try {
     // Calculate total body size (includes messages, tools, system, thinking config, etc.)
-    const bodyStr = JSON.stringify(body);
+    // Images are billed by pixels, not by base64 length: counting the payload as
+    // text made one screenshot cost ~135k tokens and repeat on every later turn.
+    let images = 0;
+    const bodyStr = JSON.stringify(body, function (key, value) {
+      if (typeof value !== "string") return value;
+      const isDataUri = value.startsWith("data:image/");
+      const isClaudeBase64 = key === "data" && this?.type === "base64";
+      if (!isDataUri && !isClaudeBase64) return value;
+      images++;
+      return "";
+    });
     const totalChars = bodyStr.length;
 
     // Estimate: ~4 chars per token (rough average across all tokenizers)
-    return Math.ceil(totalChars / 4);
+    return Math.ceil(totalChars / 4) + images * IMAGE_TOKENS;
   } catch (err) {
     // Fallback if stringify fails
     return 0;
